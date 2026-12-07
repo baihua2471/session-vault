@@ -51,6 +51,42 @@ with tempfile.TemporaryDirectory() as tmp:
  assert not any('codex rollout outside home: compressed' in warning for warning in warnings),warnings
  assert not sv.head_path(root/'vault','fixture').exists()
 
+# JSONL record boundaries are LF only; Unicode separators may appear in JSON
+# strings and must not be treated as physical record breaks.
+with tempfile.TemporaryDirectory() as tmp:
+ root=Path(tmp);rollout=root/'unicode.jsonl'
+ records=[json.dumps({'type':'session_meta','payload':{'id':'unicode-session','note':'before\u2028middle\u2029after'}},ensure_ascii=False)]
+ records.extend(json.dumps({'type':'message','index':i,'text':'fixture'},ensure_ascii=False) for i in range(1827))
+ raw=('\n'.join(records)+'\n').encode('utf-8');rollout.write_bytes(raw)
+ parsed_raw,parsed=sv.parse_jsonl(rollout)
+ assert parsed_raw==raw and len(parsed)==1828 and parsed[0]['payload']['note']=='before\u2028middle\u2029after'
+ rollout.write_bytes(raw.replace(b'\n',b'\r\n'))
+ _,crlf_records=sv.parse_jsonl(rollout)
+ assert len(crlf_records)==1828 and crlf_records[0]['payload']['note']=='before\u2028middle\u2029after'
+ vault=root/'vault';vault.mkdir();digest=sv.put(vault,raw);snapshot=vault/'snapshots/fixture/unicode';snapshot.mkdir(parents=True)
+ manifest={'version':1,'sources':[],'sessions':[{'provider':'codex','id':'unicode-session','title':'Unicode separator fixture','files':[{'path':'sessions/unicode.jsonl','hash':digest}]}],'native_databases':[],'profile_files':[],'extras':[],'warnings':[]}
+ (snapshot/'manifest.json').write_text(json.dumps(manifest),encoding='utf-8')
+ report=sv.verify_snapshot(vault,snapshot)
+ assert report['complete'] and report['restorable'] and report['session_count']==1 and report['errors']==[],report
+
+# A truly truncated JSON record must still fail verification and preserve the
+# previous verified head instead of promoting the incomplete candidate.
+with tempfile.TemporaryDirectory() as tmp:
+ root=Path(tmp);home=root/'codex';home.mkdir();rollout=home/'sessions/rollout.jsonl';rollout.parent.mkdir()
+ rollout.write_text(json.dumps({'type':'session_meta','payload':{'id':'bad-json'}})+'\n',encoding='utf-8')
+ db=sqlite3.connect(home/'state_5.sqlite');db.execute('create table threads(id text primary key,rollout_path text,cwd text,title text,thread_section_id text)')
+ db.execute('insert into threads values(?,?,?,?,?)',('bad-json',str(rollout),'','Truncated JSON fixture',''));db.commit();db.close()
+ args=argparse.Namespace(vault=str(root/'vault'),host='fixture',provider=['codex'],include=[],codex_home=str(home),claude_home=str(root/'none-claude'),hermes_home=str(root/'none-hermes'),pi_home=str(root/'none-pi'),codebuddy_home=str(root/'none-codebuddy'),zcode_home=str(root/'none-zcode'),agents_home=None,codebuddy_cn_exports=None)
+ sv.backup(args);head=sv.head_path(root/'vault','fixture');verified_head=head.read_bytes()
+ rollout.write_text('{"type":"message","content":"truncated string\n',encoding='utf-8')
+ try:sv.backup(args)
+ except ValueError as e:assert 'previous verified snapshot is unchanged' in str(e)
+ else:raise AssertionError('truncated JSONL must not promote an incomplete snapshot')
+ assert head.read_bytes()==verified_head
+ failed_reports=[sv.verify_snapshot(root/'vault',p) for p in (root/'vault/snapshots/fixture').iterdir()]
+ invalid_report=next((report for report in failed_reports if not report['complete']),None)
+ assert invalid_report and any('invalid JSONL' in e and 'Unterminated string' in e for e in invalid_report['errors']),failed_reports
+
 with tempfile.TemporaryDirectory() as tmp:
  r=Path(tmp); homes={p:r/p for p in ['codex','claude','hermes','pi','codebuddy','zcode']}
  for h in homes.values():h.mkdir()
@@ -112,8 +148,8 @@ with tempfile.TemporaryDirectory() as tmp:
  b.apply=True;sv.restore(b)
  c=sqlite3.connect(targets['codex']/'state_5.sqlite');row=c.execute('select cwd,rollout_path from threads').fetchone();assert row[0]=='/new/project';assert Path(row[1]).exists();assert '/old/project in message text' in Path(row[1]).read_text();c.close()
  assert (targets['claude']/'projects/-new-project/two.jsonl').exists()
- pi_file=targets['pi']/'sessions/--new-project--/pi-four.jsonl';assert pi_file.exists();pi_rows=[json.loads(x) for x in pi_file.read_text().splitlines()];assert pi_rows[0]['cwd']=='/new/project';assert pi_rows[1]['name']=='Pi named session'
- cb_file=targets['codebuddy']/'projects/opaque-project/cb-five.jsonl';assert cb_file.exists();cb_rows=[json.loads(x) for x in cb_file.read_text().splitlines()];assert cb_rows[0]['cwd']=='/new/project';assert cb_rows[1]['content']=='CodeBuddy first prompt'
+ pi_file=targets['pi']/'sessions/--new-project--/pi-four.jsonl';assert pi_file.exists();pi_rows=[json.loads(x) for x in pi_file.read_text().split('\n') if x.strip()];assert pi_rows[0]['cwd']=='/new/project';assert pi_rows[1]['name']=='Pi named session'
+ cb_file=targets['codebuddy']/'projects/opaque-project/cb-five.jsonl';assert cb_file.exists();cb_rows=[json.loads(x) for x in cb_file.read_text().split('\n') if x.strip()];assert cb_rows[0]['cwd']=='/new/project';assert cb_rows[1]['content']=='CodeBuddy first prompt'
  cb_bundles=list(cb_target.glob('CodeBuddy-CN-Import-*.zip'));assert len(cb_bundles)==1
  with zipfile.ZipFile(cb_bundles[0]) as zf:
   cb_entries={Path(n).stem:sv.validate_codebuddy_cn_archive(zf.read(n))[1] for n in zf.namelist()}

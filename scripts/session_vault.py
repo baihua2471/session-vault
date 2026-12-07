@@ -157,9 +157,14 @@ def collect_profile_files(provider,home):
    if base.is_dir():candidates.extend(p for p in base.rglob('*') if p.is_file() and not p.is_symlink() and not any(x in PROFILE_SKIP_DIRS for x in p.relative_to(home).parts))
  return sorted(set(candidates))
 
+def split_jsonl_lines(data):
+ # JSONL records are delimited by LF. str.splitlines() also splits Unicode
+ # separators such as U+2028 even when they occur inside a JSON string.
+ return data.split(b'\n') if isinstance(data,bytes) else data.split('\n')
+
 def parse_jsonl(path):
  raw=stable(path);data=raw.decode('utf-8');records=[]
- for number,line in enumerate(data.splitlines(),1):
+ for number,line in enumerate(split_jsonl_lines(data),1):
   if not line.strip():continue
   try:record=json.loads(line)
   except Exception as e:raise ValueError('Invalid JSONL at '+str(path)+':'+str(number)+': '+str(e)) from e
@@ -343,7 +348,7 @@ def verify_snapshot(root,folder):
    if str(f.get('path','')).lower().endswith('.jsonl'):
     try:
      data=get(root,h).decode('utf-8')
-     for n,line in enumerate(data.splitlines(),1):
+     for n,line in enumerate(split_jsonl_lines(data),1):
       if not line.strip():continue
       try:json.loads(line)
       except Exception as e:
@@ -562,7 +567,7 @@ def backup_locked(a):
    for sub in ['sessions','archived_sessions']:
     for p in (home/sub).rglob('*.jsonl'):
      if p.resolve() in seen:continue
-     b=stable(p); lines=b.splitlines()
+     b=stable(p); lines=split_jsonl_lines(b)
      if not lines:continue
      r=json.loads(lines[0]);r=r.get('payload',r)
      if not r.get('id'):continue
@@ -570,7 +575,7 @@ def backup_locked(a):
      add(provider,r['id'],title,r.get('cwd'),[file(p,home)],group='unindexed',title_source=title_source)
   elif provider=='claude':
    for p in (home/'projects').glob('*/*.jsonl'):
-    rr=[json.loads(x) for x in stable(p).splitlines() if x.strip()];sid=next((r.get('sessionId') for r in rr if r.get('sessionId')),p.stem)
+    rr=[json.loads(x) for x in split_jsonl_lines(stable(p)) if x.strip()];sid=next((r.get('sessionId') for r in rr if r.get('sessionId')),p.stem)
     cwd=next((r.get('cwd') for r in rr if r.get('cwd')),'')
     title_record=next((r for r in reversed(rr) if r.get('summary') or r.get('customTitle')),{})
     title=title_record.get('summary') or title_record.get('customTitle') or sid
@@ -948,7 +953,7 @@ def restore(a):
    if session_maps and s['provider']=='codebuddy-cn':
     b=dump(rewrite(json.loads(b.decode('utf-8')),session_maps)).encode('utf-8')
    elif session_maps:
-    b=('\n'.join(json.dumps(rewrite(json.loads(x),session_maps),ensure_ascii=False) for x in b.decode().splitlines() if x.strip())+'\n').encode()
+    b=('\n'.join(json.dumps(rewrite(json.loads(x),session_maps),ensure_ascii=False) for x in split_jsonl_lines(b.decode()) if x.strip())+'\n').encode()
    if dest.exists() and dest.read_bytes()!=b:raise ValueError('Conflict, refusing overwrite: '+str(dest))
    files.append((dest,b))
   db=None
