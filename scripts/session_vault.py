@@ -54,18 +54,65 @@ def sqlite_bytes(c):
 def tables(c): return [r[0] for r in c.execute("select name from sqlite_master where type='table' and name not like 'sqlite_%' and sql not like '%VIRTUAL TABLE%'")]
 def rows(c,t,where='',args=()): return [{k:enc(v) for k,v in dict(r).items()} for r in c.execute('SELECT * FROM "'+t.replace('"','""')+'" '+where,args)]
 def cols(c,t): return [r[1] for r in c.execute('PRAGMA table_info("'+t.replace('"','""')+'")')]
+def zip_member(data,name):
+ out=io.BytesIO()
+ with zipfile.ZipFile(out,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=6) as z:z.writestr(name,data,compress_type=zipfile.ZIP_DEFLATED,compresslevel=6)
+ return out.getvalue()
+def unzip_single(data,name,label):
+ try:
+  with zipfile.ZipFile(io.BytesIO(data),'r') as z:
+   entries=z.infolist()
+   if len(entries)!=1:raise ValueError(label+' ZIP must contain exactly one member')
+   entry=entries[0]
+   if entry.filename!=name or entry.is_dir():raise ValueError(label+' ZIP member name mismatch')
+   return z.read(entry)
+ except ValueError:raise
+ except Exception as e:raise ValueError('Invalid '+label+' ZIP: '+str(e)) from e
+def manifest_bytes(folder,expected_hash=None):
+ folder=Path(folder);plain=folder/'manifest.json';compressed=folder/'manifest.json.zip';found=[]
+ if plain.exists():
+  if plain.is_symlink() or not plain.is_file():raise ValueError('Manifest path is not a regular file: '+str(plain))
+  found.append(('plain',plain.read_bytes()))
+ if compressed.exists():
+  if compressed.is_symlink() or not compressed.is_file():raise ValueError('Manifest ZIP is not a regular file: '+str(compressed))
+  found.append(('zip',unzip_single(compressed.read_bytes(),'manifest.json','manifest')))
+ if not found:raise FileNotFoundError('Snapshot manifest is missing: '+str(folder))
+ if len(found)==2:
+  same=found[0][1]==found[1][1]
+  if expected_hash:
+   matches=[raw for kind,raw in found if sha(raw)==expected_hash]
+   if len(matches)==1:return matches[0]
+   if same and matches:return matches[0]
+   raise ValueError('Snapshot manifests do not match the expected hash')
+  if not same:raise ValueError('Snapshot contains conflicting plain and ZIP manifests')
+  return found[0][1]
+ raw=found[0][1]
+ if expected_hash and sha(raw)!=expected_hash:raise ValueError('Snapshot manifest hash mismatch')
+ return raw
+def has_manifest(folder):
+ folder=Path(folder)
+ return (folder/'manifest.json').is_file() or (folder/'manifest.json.zip').is_file()
 def put(root,b):
- h=sha(b);p=root/'objects'/h[:2]/h;p.parent.mkdir(parents=True,exist_ok=True)
+ h=sha(b);p=root/'objects'/h[:2]/(h+'.zip');legacy=root/'objects'/h[:2]/h;p.parent.mkdir(parents=True,exist_ok=True)
+ existing=None
  if p.exists():
   try:
-   if sha(p.read_bytes())==h:return h
-  except OSError:pass
- atomic_write(p,b)
- if sha(p.read_bytes())!=h:raise ValueError('Object write verification failed: '+h)
+   existing=get(root,h)
+  except (OSError,ValueError,zipfile.BadZipFile):pass
+  if existing==b:
+   if legacy.is_file() and not legacy.is_symlink() and legacy.read_bytes()==b:legacy.unlink()
+   return h
+ atomic_write(p,zip_member(b,h))
+ if get(root,h)!=b:raise ValueError('Object write verification failed: '+h)
+ if legacy.is_file() and not legacy.is_symlink() and legacy.read_bytes()==b:legacy.unlink()
  return h
 def get(root,h):
  if not re.fullmatch('[0-9a-f]{64}',h):raise ValueError('Invalid object hash')
- b=(root/'objects'/h[:2]/h).read_bytes()
+ zipped=root/'objects'/h[:2]/(h+'.zip');plain=root/'objects'/h[:2]/h
+ if zipped.exists():
+  if zipped.is_symlink() or not zipped.is_file():raise ValueError('Object ZIP is not a regular file: '+h)
+  b=unzip_single(zipped.read_bytes(),h,'object')
+ else:b=plain.read_bytes()
  if sha(b)!=h:raise ValueError('Corrupt object '+h)
  return b
 class SessionChangedError(ValueError):
@@ -310,7 +357,7 @@ def pi_session_directory(cwd):
 def verify_snapshot(root,folder):
  root=Path(root);folder=Path(folder);errors=[]
  try:
-  raw=(folder/'manifest.json').read_bytes();manifest=json.loads(raw)
+  raw=manifest_bytes(folder);manifest=json.loads(raw)
  except Exception as e:return {'snapshot':str(folder),'restorable':False,'complete':False,'errors':['manifest unreadable: '+str(e)],'warnings':[]}
  if not isinstance(manifest,dict):return {'snapshot':str(folder),'restorable':False,'complete':False,'errors':['manifest root must be an object'],'warnings':[]}
  if manifest.get('version')!=1:errors.append('unsupported manifest version')
@@ -401,7 +448,7 @@ def head_path(root,host):return Path(root)/'heads'/(safe_part(host)+'.json')
 def previous_manifest(root,host):
  try:
   root=Path(root);pointer=json.loads(head_path(root,host).read_text());folder=(root/pointer['snapshot_rel']).resolve();folder.relative_to(root.resolve())
-  raw=(folder/'manifest.json').read_bytes()
+  raw=manifest_bytes(folder,pointer.get('manifest_sha256'))
   if sha(raw)!=pointer.get('manifest_sha256'):return None
   manifest=json.loads(raw)
   return manifest if isinstance(manifest,dict) else None
@@ -417,11 +464,15 @@ def matching_ack(root,folder,manifest,manifest_hash,receiver=None):
    if ack.get('snapshot_id')==sid and ack.get('manifest_sha256')==manifest_hash and ack.get('origin_host')==manifest.get('host') and safe_part(ack.get('receiver_host',''))==p.stem:return p
   except Exception:continue
  return None
-def referenced_hashes(root):
- refs=set()
- for p in Path(root).glob('snapshots/*/*/manifest.json'):
-  try:m=json.loads(p.read_text())
-  except Exception as e:raise ValueError('Cannot safely collect objects because a manifest is unreadable: '+str(p)) from e
+def referenced_hashes(root,excluded_folders=()):
+ root=Path(root);refs=set();excluded={Path(p).resolve() for p in excluded_folders};folders=set()
+ for p in root.glob('snapshots/*/*/manifest.json*'):
+  if p.name not in {'manifest.json','manifest.json.zip'}:continue
+  folders.add(p.parent)
+ for folder in sorted(folders):
+  try:m=json.loads(manifest_bytes(folder))
+  except Exception as e:raise ValueError('Cannot safely collect objects because a manifest is unreadable: '+str(folder)) from e
+  if folder.resolve() in excluded:continue
   for s in m.get('sessions',[]):
    for f in s.get('files',[]):
     if isinstance(f,dict) and re.fullmatch('[0-9a-f]{64}',str(f.get('hash',''))):refs.add(f['hash'])
@@ -434,22 +485,29 @@ def prune_acknowledged(root,host):
  if not hp.is_file():return {'acknowledged':False,'removed_snapshots':0,'removed_objects':0}
  try:
   pointer=json.loads(hp.read_text());folder=(root/pointer['snapshot_rel']).resolve();folder.relative_to(root.resolve())
-  raw=(folder/'manifest.json').read_bytes();manifest=json.loads(raw);manifest_hash=sha(raw)
+  raw=manifest_bytes(folder,pointer.get('manifest_sha256'));manifest=json.loads(raw);manifest_hash=sha(raw)
   if manifest_hash!=pointer.get('manifest_sha256'):return {'acknowledged':False,'removed_snapshots':0,'removed_objects':0,'reason':'head manifest hash mismatch'}
   report=verify_snapshot(root,folder)
   if not report['complete']:return {'acknowledged':False,'removed_snapshots':0,'removed_objects':0,'reason':'head snapshot no longer verifies'}
   receipt=matching_ack(root,folder,manifest,manifest_hash)
   if not receipt:return {'acknowledged':False,'removed_snapshots':0,'removed_objects':0}
  except Exception as e:return {'acknowledged':False,'removed_snapshots':0,'removed_objects':0,'reason':str(e)}
- home=root/'snapshots'/str(host);removed=0
+ home=root/'snapshots'/str(host);removed_folders=[]
  if home.is_dir() and not home.is_symlink():
   for old in home.iterdir():
    if old.resolve()==folder.resolve() or old.is_symlink() or not old.is_dir():continue
+   removed_folders.append(old)
+ try:refs=referenced_hashes(root,removed_folders)
+ except Exception as e:return {'acknowledged':False,'removed_snapshots':0,'removed_objects':0,'reason':str(e)}
+ removed=0
+ if home.is_dir() and not home.is_symlink():
+  for old in removed_folders:
    shutil.rmtree(old);removed+=1
- refs=referenced_hashes(root);removed_objects=0;objroot=root/'objects'
+ removed_objects=0;objroot=root/'objects'
  if objroot.exists():
   for obj in objroot.glob('*/*'):
-   if obj.is_file() and re.fullmatch('[0-9a-f]{64}',obj.name) and obj.name not in refs:
+   match=re.fullmatch(r'([0-9a-f]{64})(?:\.zip)?',obj.name)
+   if obj.is_file() and not obj.is_symlink() and match and match.group(1) not in refs:
     obj.unlink();removed_objects+=1
   for d in objroot.iterdir():
    if d.is_dir() and not d.is_symlink():
@@ -464,7 +522,7 @@ def verify_command(a):
  report=verify_snapshot(root,folder)
  if a.ack:
   if not report['complete']:raise ValueError('Snapshot is incomplete; no acknowledgement was written: '+dump(report))
-  manifest=json.loads((folder/'manifest.json').read_text());origin=safe_part(manifest.get('host','unknown'));receiver=a.receiver or __import__('socket').gethostname()
+  manifest=json.loads(manifest_bytes(folder));origin=safe_part(manifest.get('host','unknown'));receiver=a.receiver or __import__('socket').gethostname()
   receipt=dict(version=1,origin_host=manifest.get('host'),snapshot_id=folder.name,manifest_sha256=report['manifest_sha256'],receiver_host=receiver,verified=time.time(),verification=dict(session_count=report['session_count'],native_database_count=report['native_database_count'],profile_file_count=report['profile_file_count'],object_count=report['object_count']))
   dest=root/'acks'/origin/folder.name/(safe_part(receiver)+'.json');atomic_write(dest,dump(receipt).encode());report['ack_written']=str(dest)
  print(dump(report))
@@ -473,13 +531,17 @@ def resolve_snapshot(root,value,host=None):
  root=Path(root).expanduser().resolve()
  if value!='latest':return Path(value).expanduser().resolve()
  base=root/'snapshots'/(str(host) if host else '')
- manifests=list(base.glob('*/manifest.json')) if host else list((root/'snapshots').glob('*/*/manifest.json'))
+ manifests=list(base.glob('*/manifest.json*')) if host else list((root/'snapshots').glob('*/*/manifest.json*'))
  candidates=[]
+ folders=set()
  for manifest_path in manifests:
+  if manifest_path.name not in {'manifest.json','manifest.json.zip'}:continue
   if manifest_path.is_symlink():continue
   folder=manifest_path.parent.resolve()
+  if folder in folders:continue
+  folders.add(folder)
   try:
-   folder.relative_to(root);manifest=json.loads(manifest_path.read_text());created=float(manifest.get('created',manifest_path.stat().st_mtime))
+   folder.relative_to(root);raw=manifest_bytes(folder);manifest=json.loads(raw);created=float(manifest.get('created',manifest_path.stat().st_mtime))
    candidates.append((created,folder))
   except Exception:continue
  for created,folder in sorted(candidates,key=lambda x:(x[0],x[1].name),reverse=True):
@@ -489,7 +551,7 @@ def resolve_snapshot(root,value,host=None):
 
 def latest_command(a):
  root=Path(a.vault).expanduser().resolve();folder=resolve_snapshot(root,'latest',a.host);report=verify_snapshot(root,folder)
- print(dump({'snapshot':str(folder),'host':json.loads((folder/'manifest.json').read_text()).get('host'),'verification':report}))
+ print(dump({'snapshot':str(folder),'host':json.loads(manifest_bytes(folder)).get('host'),'verification':report}))
 
 @contextlib.contextmanager
 def vault_lock(root):
@@ -696,7 +758,7 @@ def backup_locked(a):
  manifest=dict(version=1,created=time.time(),host=a.host,sources=sources,sessions=items,native_databases=native_databases,profile_files=profile_files,profile_exclusions=profile_exclusions,extras=extras,warnings=warnings)
  sid=time.strftime('%Y%m%d-%H%M%S')+'-'+sha(dump(manifest).encode())[:10]
  folder=root/'snapshots'/a.host/sid;folder.mkdir(parents=True)
- render(folder,manifest);atomic_write(folder/'manifest.json',dump(manifest).encode())
+ render(folder,manifest);atomic_write(folder/'manifest.json.zip',zip_member(dump(manifest).encode(),'manifest.json'))
  report=verify_snapshot(root,folder);report['snapshot_id']=sid;report['retention']=retention;report['sources']=[dict(provider=s.get('provider'),present=s.get('present'),home=s.get('home'),session_count=s.get('session_count',0)) for s in sources];report['credential_files_excluded']=sum(1 for f in profile_exclusions if str(f.get('reason','')).startswith('credential'));report['profile_exclusions']=profile_exclusions
  print(dump(report))
  if not report['complete']:raise ValueError('Backup snapshot was not promoted because verification found incomplete data; the previous verified snapshot is unchanged')
@@ -765,13 +827,13 @@ def parse_maps(values):
 
 def restore_ui(a):
  root=Path(a.vault).expanduser().resolve();p=resolve_snapshot(root,a.snapshot,getattr(a,'host',None))
- m=json.loads((p/'manifest.json').read_text());maps=parse_maps(a.map)
+ raw=manifest_bytes(p);m=json.loads(raw);maps=parse_maps(a.map)
  sessions=[]
  for s in m.get('sessions',[]):
   target=remap(s.get('cwd') or '',maps)
   if s['provider']=='codebuddy-cn' and not (s.get('cwd') or ''):target=str(Path(getattr(a,'codebuddy_cn_home',Path.home()/'Documents'/'CodeBuddy CN Imports')).expanduser().resolve())
   sessions.append(dict(id=s['id'],provider=s['provider'],title=s.get('title') or s['id'],title_source=session_title_source(s),source_cwd=s.get('cwd') or '',target_cwd=target,group=s.get('group') or ''))
- data=dict(vault=str(root),snapshot=str(p),snapshot_rel=p.relative_to(root).as_posix(),manifest_sha256=sha((p/'manifest.json').read_bytes()),name_prefix=a.name_prefix,sessions=sessions)
+ data=dict(vault=str(root),snapshot=str(p),snapshot_rel=p.relative_to(root).as_posix(),manifest_sha256=sha(raw),name_prefix=a.name_prefix,sessions=sessions)
  encoded=json.dumps(data,ensure_ascii=False,separators=(',',':')).replace('<','\\u003c').replace('>','\\u003e').replace('&','\\u0026')
  template=Path(__file__).resolve().parent.parent/'assets'/'restore-ui.html'
  page=template.read_text().replace('__SESSION_DATA_URI__',quote(encoded,safe=''))
@@ -850,10 +912,9 @@ def read_restore_plan(plan_path,root_override,snapshot_override):
  else:snapshot=Path(plan.get('snapshot') or '').expanduser().resolve()
  try:snapshot.relative_to(root)
  except ValueError:raise ValueError('Restore plan snapshot must be inside the selected vault')
- if not (snapshot/'manifest.json').is_file():raise ValueError('Restore plan snapshot is missing; pass --snapshot')
- manifest_bytes=(snapshot/'manifest.json').read_bytes()
- if plan.get('manifest_sha256') and sha(manifest_bytes)!=plan['manifest_sha256']:raise ValueError('Restore plan belongs to a different snapshot manifest')
- return plan,root,snapshot,json.loads(manifest_bytes)
+ if not has_manifest(snapshot):raise ValueError('Restore plan snapshot is missing; pass --snapshot')
+ raw=manifest_bytes(snapshot,plan.get('manifest_sha256'))
+ return plan,root,snapshot,json.loads(raw)
 
 def profile_restore_targets(manifest,homes):
  targets=[]
@@ -899,7 +960,7 @@ def restore(a):
   root=Path(a.vault).expanduser().resolve();p=resolve_snapshot(root,a.snapshot,getattr(a,'host',None))
   try:p.relative_to(root)
   except ValueError:raise ValueError('Snapshot must be inside the selected vault')
-  m=json.loads((p/'manifest.json').read_text());maps=parse_maps(a.map)
+  m=json.loads(manifest_bytes(p));maps=parse_maps(a.map)
   selected=[s for s in m['sessions'] if (not a.provider or s['provider']==a.provider) and (not a.session or s['id'] in a.session) and (not a.project or s['cwd']==a.project)]
   if a.session and set(a.session)-{s['id'] for s in selected}:raise ValueError('Requested session not found')
   maps_by_session={(s['provider'],s['id']):maps for s in selected};targets={(s['provider'],s['id']):remap(s.get('cwd') or '',maps) for s in selected}

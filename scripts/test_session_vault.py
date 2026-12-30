@@ -1,9 +1,118 @@
-import importlib.util,tempfile,sqlite3,json,argparse
+import importlib.util,tempfile,sqlite3,json,argparse,contextlib
 import io,zipfile,os
 from pathlib import Path
 from unittest import mock
 from types import SimpleNamespace
 spec=importlib.util.spec_from_file_location('sv',str(Path(__file__).with_name('session_vault.py')));sv=importlib.util.module_from_spec(spec);spec.loader.exec_module(sv)
+
+def read_manifest(folder):
+ folder=Path(folder)
+ if (folder/'manifest.json.zip').is_file():
+  with zipfile.ZipFile(folder/'manifest.json.zip') as archive:return json.loads(archive.read('manifest.json'))
+ return json.loads((folder/'manifest.json').read_bytes())
+
+def raw_manifest_bytes(folder):
+ folder=Path(folder)
+ if (folder/'manifest.json.zip').is_file():
+  with zipfile.ZipFile(folder/'manifest.json.zip') as archive:return archive.read('manifest.json')
+ return (folder/'manifest.json').read_bytes()
+
+def test_manifest_bytes(manifest):
+ return json.dumps(manifest,ensure_ascii=False,sort_keys=True,indent=2).encode('utf-8')
+
+def write_test_snapshot(vault,host,snapshot_id,created,manifest,compressed=False):
+ folder=Path(vault)/'snapshots'/host/snapshot_id;folder.mkdir(parents=True)
+ manifest=dict(manifest);manifest.setdefault('created',created)
+ raw=test_manifest_bytes(manifest)
+ if compressed:
+  with zipfile.ZipFile(folder/'manifest.json.zip','w',compression=zipfile.ZIP_DEFLATED) as archive:archive.writestr('manifest.json',raw)
+ else:(folder/'manifest.json').write_bytes(raw)
+ return folder,raw
+
+def legacy_put(vault,data):
+ digest=sv.sha(data);path=Path(vault)/'objects'/digest[:2]/digest;path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(data);return digest
+
+# Newly stored content is a single-member DEFLATE ZIP while the digest stays
+# the SHA-256 of the original, uncompressed bytes.
+with tempfile.TemporaryDirectory() as tmp:
+ vault=Path(tmp)/'vault';payload=(b'session-vault repetitive fixture\n'*8192)+bytes(range(256));digest=sv.sha(payload)
+ legacy_path=vault/'objects'/digest[:2]/digest;legacy_path.parent.mkdir(parents=True,exist_ok=True);legacy_path.write_bytes(payload)
+ with mock.patch.object(sv,'zip_member',return_value=b'broken zip archive'):
+  try:sv.put(vault,payload)
+  except ValueError:pass
+  else:raise AssertionError('put must reject an unverified ZIP before removing the matching legacy object')
+ assert legacy_path.is_file() and legacy_path.read_bytes()==payload,'failed ZIP verification must preserve the matching legacy object'
+ assert sv.put(vault,payload)==digest,'valid legacy raw data should migrate to the ZIP representation'
+ archive_path=vault/'objects'/digest[:2]/(digest+'.zip')
+ assert archive_path.is_file(),f'new object was not written as ZIP: {archive_path}'
+ assert not legacy_path.exists(),'identical legacy raw data should be removed after ZIP verification'
+ with zipfile.ZipFile(archive_path) as archive:
+  assert archive.namelist()==[digest],archive.namelist()
+  assert archive.getinfo(digest).compress_type==zipfile.ZIP_DEFLATED
+  assert archive.read(digest)==payload
+ assert sv.get(vault,digest)==payload
+ assert sv.put(vault,payload)==digest,'identical content must keep the same content address'
+ assert list((vault/'objects'/digest[:2]).iterdir())==[archive_path],'deduplicated writes must not create a second object'
+
+# A legacy raw file whose name claims the requested hash but whose actual
+# contents differ is retained for diagnosis while the verified ZIP is written.
+with tempfile.TemporaryDirectory() as tmp:
+ vault=Path(tmp)/'vault';payload=b'correct content';digest=sv.sha(payload);legacy_path=vault/'objects'/digest[:2]/digest;legacy_path.parent.mkdir(parents=True,exist_ok=True)
+ mismatched_legacy=b'legacy bytes do not match their hash';legacy_path.write_bytes(mismatched_legacy)
+ assert sv.put(vault,payload)==digest
+ assert legacy_path.is_file() and legacy_path.read_bytes()==mismatched_legacy,'mismatched legacy raw data must be kept intact'
+ assert sv.get(vault,digest)==payload,'the new verified ZIP must remain readable'
+
+# Legacy raw objects and compressed objects can be read side by side. The
+# uncompressed manifest itself is also still a supported legacy format.
+with tempfile.TemporaryDirectory() as tmp:
+ vault=Path(tmp)/'vault';vault.mkdir();old_data=b'{"type":"message","content":"legacy"}\n';new_data=b'{"type":"message","content":"compressed"}\n'
+ old_hash=legacy_put(vault,old_data);new_hash=sv.put(vault,new_data)
+ manifest={'version':1,'host':'mixed','created':1,'sources':[],'sessions':[{'provider':'claude','id':'old','title':'legacy session','files':[{'path':'old.jsonl','hash':old_hash}]},{'provider':'claude','id':'new','title':'compressed session','files':[{'path':'new.jsonl','hash':new_hash}]}],'native_databases':[],'profile_files':[],'extras':[],'warnings':[]}
+ snapshot,_=write_test_snapshot(vault,'mixed','mixed-fixture',1,manifest,compressed=False)
+ report=sv.verify_snapshot(vault,snapshot)
+ assert report['complete'] and report['restorable'] and report['session_count']==2,report
+ assert sv.get(vault,old_hash)==old_data and sv.get(vault,new_hash)==new_data
+ assert not (snapshot/'manifest.json.zip').exists(),'legacy snapshots retain their original manifest file'
+
+# A broken newest ZIP object must be rejected and latest must fall back to the
+# older verified legacy snapshot.
+with tempfile.TemporaryDirectory() as tmp:
+ vault=Path(tmp)/'vault';vault.mkdir();old_data=b'{"type":"message","content":"good old snapshot"}\n';old_hash=legacy_put(vault,old_data)
+ old_manifest={'version':1,'host':'fallback','created':10,'sources':[],'sessions':[{'provider':'claude','id':'old','title':'older verified snapshot','files':[{'path':'old.jsonl','hash':old_hash}]}],'native_databases':[],'profile_files':[],'extras':[],'warnings':[]}
+ older,_=write_test_snapshot(vault,'fallback','older',10,old_manifest)
+ new_data=b'{"type":"message","content":"newest but corrupt"}\n';new_hash=sv.sha(new_data);new_obj=vault/'objects'/new_hash[:2]/(new_hash+'.zip');new_obj.parent.mkdir(parents=True,exist_ok=True);new_obj.write_bytes(b'broken zip archive')
+ newest_manifest={'version':1,'host':'fallback','created':20,'sources':[],'sessions':[{'provider':'claude','id':'new','title':'corrupted newest snapshot','files':[{'path':'new.jsonl','hash':new_hash}]}],'native_databases':[],'profile_files':[],'extras':[],'warnings':[]}
+ newest,_=write_test_snapshot(vault,'fallback','newest',20,newest_manifest,compressed=True)
+ newest_report=sv.verify_snapshot(vault,newest)
+ assert not newest_report['complete'] and any('Corrupt object' in error or 'zip' in error.lower() for error in newest_report['errors']),newest_report
+ try:sv.get(vault,new_hash)
+ except Exception:pass
+ else:raise AssertionError('corrupt ZIP object must be rejected')
+ assert sv.resolve_snapshot(vault,'latest','fallback')==older.resolve(),'latest must skip a corrupt newer ZIP and return the older verified snapshot'
+
+# Acknowledging and pruning one host's history must keep an object still
+# referenced by another host's snapshot after new compressed writes.
+with tempfile.TemporaryDirectory() as tmp:
+ root=Path(tmp);vault=root/'vault';homes={host:root/('claude-'+host) for host in ('origin','receiver')}
+ for home in homes.values():(home/'projects/project').mkdir(parents=True)
+ def backup_claude(host,body):
+  home=homes[host];(home/'projects/project/session.jsonl').write_text(body,encoding='utf-8')
+  args=argparse.Namespace(vault=str(vault),host=host,provider=['claude'],include=[],codebuddy_cn_exports=None,codex_home=str(root/'missing-codex'),claude_home=str(home),hermes_home=str(root/'missing-hermes'),pi_home=str(root/'missing-pi'),codebuddy_home=str(root/'missing-codebuddy'),zcode_home=str(root/'missing-zcode'),agents_home=None)
+  with contextlib.redirect_stdout(io.StringIO()):sv.backup(args)
+ shared_body=(json.dumps({'sessionId':'shared-session','cwd':'/fixture','customTitle':'ZIP GC fixture','content':'shared across hosts'},separators=(',',':'))+'\n').encode()
+ current_body=(json.dumps({'sessionId':'shared-session','cwd':'/fixture','customTitle':'ZIP GC fixture','content':'new origin payload'},separators=(',',':'))+'\n').encode()
+ backup_claude('origin',shared_body.decode());old_origin=sv.resolve_snapshot(vault,'latest','origin')
+ backup_claude('receiver',shared_body.decode());receiver_snapshot=sv.resolve_snapshot(vault,'latest','receiver')
+ backup_claude('origin',current_body.decode());current_origin=sv.resolve_snapshot(vault,'latest','origin')
+ shared_hash=sv.sha(shared_body);current_hash=sv.sha(current_body)
+ assert current_origin!=old_origin and shared_hash!=current_hash
+ with contextlib.redirect_stdout(io.StringIO()):sv.verify_command(argparse.Namespace(vault=str(vault),snapshot='latest',host='origin',ack=True,receiver='receiver'))
+ result=sv.prune_acknowledged(vault,'origin')
+ assert result['acknowledged'] and result['removed_snapshots']==1,result
+ assert not old_origin.exists() and current_origin.exists() and receiver_snapshot.exists()
+ assert sv.verify_snapshot(vault,receiver_snapshot)['complete'] and sv.get(vault,shared_hash)==shared_body,'garbage collection removed an object referenced by the receiver snapshot'
+ assert sv.get(vault,current_hash)==current_body
 
 def codebuddy_cn_archive(sid,name,cwd=''):
  conv={'id':sid,'type':'chat','name':name,'createdAt':'2026-11-01T00:00:00Z','lastMessageAt':'2026-11-01T00:01:00Z','requests':[{'id':'req-'+sid,'type':'chat','state':'complete','messages':[{'id':'user-'+sid,'role':'user','message':'Synthetic first prompt'},{'id':'assistant-'+sid,'role':'assistant','message':'Synthetic response'}]}]}
@@ -45,7 +154,7 @@ with tempfile.TemporaryDirectory() as tmp:
   try:sv.backup(args)
   except ValueError as e:assert 'previous verified snapshot is unchanged' in str(e)
   else:raise AssertionError('backup with an unavailable zstd binary must not promote a partial snapshot')
- snapshot=next((root/'vault/snapshots/fixture').iterdir());manifest=json.loads((snapshot/'manifest.json').read_text());warnings=manifest['warnings']
+ snapshot=next((root/'vault/snapshots/fixture').iterdir());manifest=read_manifest(snapshot);warnings=manifest['warnings']
  assert any('codex rollout zstd unavailable: compressed:' in warning for warning in warnings),warnings
  assert any('codex rollout outside home: outside' in warning for warning in warnings),warnings
  assert not any('codex rollout outside home: compressed' in warning for warning in warnings),warnings
@@ -118,7 +227,12 @@ with tempfile.TemporaryDirectory() as tmp:
  for h in homes.values():(h/'auth.json').write_text('NEVER BACK UP')
  extra=r/'artifact.txt';extra.write_text('explicit artifact')
  a=argparse.Namespace(vault=str(r/'vault'),host='fixture',include=[str(extra)],provider=None,codebuddy_cn_exports=str(cb_exports),**{p+'_home':str(h) for p,h in homes.items()});sv.backup(a)
- snap=next((r/'vault/snapshots/fixture').iterdir());m=json.loads((snap/'manifest.json').read_text());assert len(m['sessions'])==7
+ snap=next((r/'vault/snapshots/fixture').iterdir());m=read_manifest(snap);assert len(m['sessions'])==7
+ manifest_archive=snap/'manifest.json.zip'
+ assert manifest_archive.is_file() and not (snap/'manifest.json').exists(),'new backups must store only manifest.json.zip'
+ with zipfile.ZipFile(manifest_archive) as archive:
+  assert archive.namelist()==['manifest.json'] and archive.getinfo('manifest.json').compress_type==zipfile.ZIP_DEFLATED
+  assert json.loads(archive.read('manifest.json'))==m
  report=sv.verify_snapshot(r/'vault',snap);assert report['complete'] and report['session_count']==7
  head_path=sv.head_path(r/'vault','fixture');verified_head=head_path.read_bytes();(cb_exports/'corrupt.json').write_text('{"schema":"wrong"}',encoding='utf-8')
  try:sv.backup(a)
@@ -155,7 +269,7 @@ with tempfile.TemporaryDirectory() as tmp:
   cb_entries={Path(n).stem:sv.validate_codebuddy_cn_archive(zf.read(n))[1] for n in zf.namelist()}
  assert set(cb_entries)=={'cn-two'} and cb_entries['cn-two']['cwd']=='/new/project'
  plan_target=r/'selected-CodeBuddy-CN-imports';plan_path=r/'restore-plan.json'
- plan={'version':1,'vault':str(r/'vault'),'snapshot':str(snap),'snapshot_rel':snap.relative_to(r/'vault').as_posix(),'manifest_sha256':sv.sha((snap/'manifest.json').read_bytes()),'sessions':[{'id':'cn-one','provider':'codebuddy-cn','title':'CodeBuddy CN named session','source_cwd':'','target_cwd':str(plan_target)}]}
+ plan={'version':1,'vault':str(r/'vault'),'snapshot':str(snap),'snapshot_rel':snap.relative_to(r/'vault').as_posix(),'manifest_sha256':sv.sha(raw_manifest_bytes(snap)),'sessions':[{'id':'cn-one','provider':'codebuddy-cn','title':'CodeBuddy CN named session','source_cwd':'','target_cwd':str(plan_target)}]}
  plan_path.write_text(json.dumps(plan),encoding='utf-8');b.plan=str(plan_path);b.map=[];b.project=None;b.apply=True;sv.restore(b)
  assert len(list(plan_target.glob('CodeBuddy-CN-Import-*.zip')))==1 and (plan_target/'exports/cn-one.json').is_file();b.plan=None
  b.restore_profile=True;b.project='/no-session';sv.restore(b);assert (targets['pi']/'skills/demo/SKILL.md').read_text()=='Pi skill';assert (targets['codebuddy']/'CODEBUDDY.md').read_text()=='Remember my preferences';assert not (targets['codebuddy']/'mcp.json').exists();assert (targets['zcode']/'AGENTS.md').read_text()=='ZCode global rules';assert (targets['zcode']/'skills/demo/SKILL.md').read_text()=='ZCode skill';assert not (targets['zcode']/'v2/credentials.json').exists() and not (targets['zcode']/'v2/telemetry-state.json').exists();b.restore_profile=False;b.project='/old/project';b.map=['/old=/new']

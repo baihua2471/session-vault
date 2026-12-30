@@ -73,6 +73,10 @@ Restore defaults to a dry run. Review the selected sessions and destinations bef
 - Credential files and profile settings with credential-like values are excluded. Credentials already inside conversation transcripts remain untouched.
 - CodeBuddy CN scheduled backups only include exports already saved in the configured folder; the IDE does not expose a supported background export command.
 
+## Archive format and compatibility
+
+New content objects use `objects/xx/<sha256>.zip`, with one member named by the original 64-character lowercase SHA-256. New manifests use `manifest.json.zip`, containing one `manifest.json` member. Both use ZIP DEFLATE level 6. Hashes are calculated over the original uncompressed bytes. Readers also accept extensionless raw objects and plain `manifest.json` files, including mixed-generation vaults. Archives with extra members, incorrect member names, invalid CRCs or a hash mismatch fail verification. Upgrade every Session Vault reader before opening a vault containing ZIP files because older versions only understand the raw layout.
+
 ## Validate
 
 ```bash
